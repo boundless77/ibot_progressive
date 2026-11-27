@@ -1,125 +1,65 @@
-"""Full-image CLS retrieval: teacher gallery/Real queries, student Fake queries.
-
-Legacy Stage 0..3 and Fake/Real checkpoints remain supported. Additional RGB
-occlusions run only when explicitly selected with --modes.
-"""
 
 import _bootstrap
 import argparse
-import hashlib
+from io import StringIO
 import json
 import logging
+import sys
 from pathlib import Path
+
 import torch
-import torch.nn.functional as F
+from omegaconf import OmegaConf
+
 from progressive.checkpoints import trusted_load
-from progressive.evaluation import encoder_from_checkpoint, fixed_input, extract
+from progressive.evaluation import RetrievalValidation, encoder_from_checkpoint
 
 
-def extract_rows(
-    model,
-    rows,
-    root,
-    device,
-    name,
-    parsing_root=None,
-    mode="clean",
-    mask_bank=None,
-    fake_model=None,
-):
-    features = []
-    logging.info("Extracting %s: %d images", name, len(rows))
-    for index, row in enumerate(rows, 1):
-        encoder = fake_model if fake_model is not None and "target_id" in row else model
-        tensor, _ = fixed_input(
-            root / row["path"],
-            root,
-            parsing_root,
-            mode,
-            mask_bank,
-            image_size=encoder.input_size,
-        )
-        features.append(extract(encoder, tensor, device))
-        if index % 256 == 0 or index == len(rows):
-            logging.info("%s: %d/%d", name, index, len(rows))
-    return features
-
-
-def retrieval_metrics(qfeats, clean, centers, identities, queries, mode):
-    """Compute identity rankings in one batch; ties follow gallery identity order."""
-    features = torch.stack(qfeats)
-    scores = features @ centers.T
-    identity_index = {identity: index for index, identity in enumerate(identities)}
-    targets = torch.tensor(
-        [identity_index[str(q.get("target_id", q.get("identity")))] for q in queries]
-    )
-    positive = scores.gather(1, targets[:, None]).squeeze(1)
-    order = scores.argsort(dim=1, descending=True, stable=True)
-    hit1 = order[:, 0] == targets
-    hit5 = (order[:, :5] == targets[:, None]).any(1)
-    is_fake = torch.tensor(["target_id" in q for q in queries])
-    metrics = {
-        "queries": len(queries),
-        "gallery_identities": len(identities),
-        "top1": hit1.float().mean().item(),
-        "top5": hit5.float().mean().item(),
-        "same_identity_cosine_mean": positive.mean().item(),
-        "other_identity_cosine_mean": (
-            (scores.sum() - positive.sum()) / (len(queries) * (len(identities) - 1))
-        ).item(),
-        "clean_occluded_cosine_mean": (features * torch.stack(clean)).sum(1).mean().item(),
-    }
-    source_scores = []
-    for i, query in enumerate(queries):
-        if "source_id" in query:
-            source = scores[i, identity_index[str(query["source_id"])]]
-            source_scores.append(
-                {
-                    "path": query["path"],
-                    "s_target": positive[i].item(),
-                    "s_source": source.item(),
-                    "target_minus_source": (positive[i] - source).item(),
-                }
-            )
-    if source_scores:
-        metrics["fake_target_source_scores"] = source_scores
-        metrics["target_gt_source_fraction"] = sum(
-            row["target_minus_source"] > 0 for row in source_scores
-        ) / len(source_scores)
-    if is_fake.any():
-        metrics["fake_top1"] = hit1[is_fake].float().mean().item()
-        metrics["fake_top5"] = hit5[is_fake].float().mean().item()
-    prefix = "fake_" if is_fake.any() else ""
-    logging.info(
-        "[%s] %sTop-1: %.2f%%   Top-5: %.2f%%",
-        mode,
-        prefix,
-        100 * metrics[prefix + "top1"],
-        100 * metrics[prefix + "top5"],
-    )
-    return metrics
+def method_configs(config, requested=None):
+    methods = config.test.get('methods')
+    if methods is None:
+        if requested:
+            raise ValueError('--methods requires named methods under test.methods in the YAML')
+        yield 'default', config
+        return
+    if not OmegaConf.is_dict(methods) or not methods:
+        raise ValueError('test.methods must map method names to nonempty path lists')
+    if 'root_path' in config.test.data:
+        raise ValueError('Use either test.methods or test.data.root_path')
+    if requested:
+        missing = set(requested) - set(methods)
+        if missing:
+            raise ValueError(f'Unknown methods: {sorted(missing)}; available: {list(methods)}')
+    for name, roots in methods.items():
+        if requested and name not in requested:
+            continue
+        if not OmegaConf.is_list(roots) or not roots or any(not isinstance(p, str) for p in roots):
+            raise ValueError(f'test.methods.{name} must be a nonempty path list')
+        selected = OmegaConf.create(OmegaConf.to_container(config, resolve=True))
+        del selected.test.methods
+        selected.test.data.root_path = roots
+        yield name, selected
 
 
 def main():
-    p = argparse.ArgumentParser()
-    p.add_argument("--checkpoints", nargs="+", required=True)
-    p.add_argument("--manifest", required=True, help="JSON with gallery and queries lists")
-    p.add_argument("--data_root", required=True)
-    p.add_argument("--parsing_root")
-    p.add_argument("--mask_bank")
-    p.add_argument(
-        "--modes",
-        nargs="+",
-        default=["clean"],
-        choices=["clean", "single", "double", "triple", "inner"],
-        help="Optional diagnostic occlusions; normal identity retrieval uses clean images",
-    )
-    p.add_argument("--device", default="cuda")
-    p.add_argument("--output", required=True)
-    args = p.parse_args()
-    out = Path(args.output)
-    out.parent.mkdir(parents=True, exist_ok=True)
-    log_path = out.with_suffix(".log")
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--checkpoints', nargs='+', required=True)
+    parser.add_argument('--configs', nargs='+', required=True,
+                        help='Training validation YAML files, evaluated separately')
+    parser.add_argument('--methods', nargs='+',
+                        help='Evaluate only these YAML method names (default: all methods)')
+    parser.add_argument('--batch_size', type=int,
+                        help='Override YAML batch_size (default: 128)')
+    parser.add_argument('--num_workers', type=int, default=4)
+    parser.add_argument('--device', default='cuda')
+    parser.add_argument('--output', required=True, help='JSON output path; also writes a .log file')
+    args = parser.parse_args()
+    if (args.batch_size is not None and args.batch_size < 1) or args.num_workers < 0:
+        parser.error('batch_size must be positive and num_workers must be nonnegative')
+    output = Path(args.output)
+    if output.suffix.lower() != '.json':
+        parser.error('--output must end in .json')
+    output.parent.mkdir(parents=True, exist_ok=True)
+    log_path = output.with_suffix('.log')
     logging.basicConfig(
         level=logging.INFO,
         format="Testing: %(asctime)s-%(message)s",
@@ -153,19 +93,16 @@ def main():
             raise ValueError("Fake Target and Source must be different")
     report = {
         "manifest_sha256": hashlib.sha256(raw).hexdigest(),
-        "note": "Default: full images, no token masking. Teacher/Real encoder builds the gallery and encodes Real queries; Student encodes Fake queries for identity and legacy Fake/Real checkpoints.",
+        "note": "Full-image CLS retrieval: Real encoder for gallery/Real queries, Student for Fake queries.",
         "checkpoints": {},
     }
     for checkpoint in args.checkpoints:
         logging.info("Checkpoint: %s", checkpoint)
         state = trusted_load(checkpoint)
-        identity_checkpoint = state.get('experiment', '').startswith('ibot-identity')
-        logging.info("Encoder policy: Teacher/Real for gallery and Real queries; %s for Fake queries; no token masking",
-                     "Student" if identity_checkpoint or "real_encoder" in state else "Teacher (legacy stage1 diagnostic)")
-        model = encoder_from_checkpoint(state, args.device, role="teacher")
+        model = encoder_from_checkpoint(state, args.device)
         fake_model = (
             encoder_from_checkpoint(state, args.device, role="student")
-            if identity_checkpoint or "real_encoder" in state
+            if "real_encoder" in state
             else None
         )
         del state
@@ -203,9 +140,8 @@ def main():
         del model, fake_model
         if args.device.startswith("cuda"):
             torch.cuda.empty_cache()
-    out.write_text(json.dumps(report, indent=2, ensure_ascii=False), encoding="utf-8")
-    logging.info("Saved results: %s   Log: %s", out, log_path)
+    logging.info('Saved results: %s  Log: %s', output, log_path)
 
 
-if __name__ == "__main__":
+if __name__ == '__main__':
     main()
