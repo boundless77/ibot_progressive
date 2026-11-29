@@ -82,7 +82,24 @@ def encoder_from_checkpoint(ckpt, device='cpu', role='teacher'):
     if not keep_mask_token:
         state = {key: value for key, value in state.items() if key != 'masked_embed'}
     model.load_state_dict(state,strict=True)
-    model = IdentityEncoder(model, input_size=ckpt.get('input_size', 224))
+    decoder = None
+    if role == 'student' and 'decoder' in ckpt:
+        from .visible_decoder import PatchDecoder
+
+        config = ckpt['decoder_config']
+        decoder = PatchDecoder(
+            model.embed_dim,
+            config['depth'],
+            config['width'],
+            config['num_patches'],
+        )
+        decoder.load_state_dict(ckpt['decoder'], strict=True)
+
+    model = IdentityEncoder(
+        model,
+        input_size=ckpt.get('input_size', 224),
+        decoder=decoder,
+    )
     model.to(device).eval().requires_grad_(False)
     return model
 

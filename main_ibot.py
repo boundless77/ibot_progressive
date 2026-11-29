@@ -220,7 +220,8 @@ def train_ibot(args):
     logger.debug('Mask data: %s', args.blendface_masks if identity else dataset.packed_mask_path)
     logger.debug('RecordIO counts: %s', dataset.counts)
     if identity:
-        logger.info('Model: iBOT + ArcFace   Loss weights (CLS/Patch/ID): 1/1/%g', args.identity_weight)
+        logger.info('Model: iBOT + ArcFace   Loss weights (CLS/Patch/ID): %g/%g/%g',
+                    args.lambda1, args.lambda2, args.identity_weight)
     if len(data_loader) == 0:
         raise ValueError("Dataset is smaller than one distributed batch; reduce batch size")
     batch_global = args.batch_size_per_gpu * utils.get_world_size()
@@ -506,10 +507,18 @@ def train_one_epoch(student, teacher, teacher_without_ddp, ibot_loss, data_loade
         with torch.cuda.amp.autocast(fp16_scaler is not None):
             # get global views
             with torch.no_grad():
-                teacher_output = teacher(images[:args.global_crops_number])
+                if args.identity_weight > 0:
+                    teacher_features, teacher_output = teacher(
+                        images[:args.global_crops_number], return_backbone_feat=True)
+                    teacher_cls = teacher_features[:, 0].clone()
+                    del teacher_features
+                else:
+                    teacher_output = teacher(images[:args.global_crops_number])
             if args.identity_weight > 0:
                 student_output, identity_loss, identity_acc = student(
-                    images[:args.global_crops_number], mask=masks[:args.global_crops_number], labels=labels)
+                    images[:args.global_crops_number], mask=masks[:args.global_crops_number],
+                    labels=labels, teacher_cls=teacher_cls)
+                del teacher_cls
             else:
                 student_output = student(images[:args.global_crops_number], mask=masks[:args.global_crops_number])
             
@@ -522,7 +531,9 @@ def train_one_epoch(student, teacher, teacher_without_ddp, ibot_loss, data_loade
                                  global_batch_size=global_batch)
             loss = all_loss.pop('loss')
             if args.identity_weight > 0:
-                loss = loss + args.identity_weight * identity_loss
+                loss = (args.lambda1 * all_loss['cls']
+                        + args.lambda2 * all_loss['patch']
+                        + args.identity_weight * identity_loss)
                 all_loss.update(identity=identity_loss, identity_acc=identity_acc)
 
         if not math.isfinite(loss.item()):

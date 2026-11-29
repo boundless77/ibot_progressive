@@ -10,11 +10,12 @@ from torch.nn import functional as F
 class IdentityEncoder(nn.Module):
     """Use backbone CLS consistently for training and retrieval."""
 
-    def __init__(self, backbone, input_size=224):
+    def __init__(self, backbone, input_size=224,decoder=None):
         super().__init__()
         self.backbone = backbone
         self.input_size = input_size
         self.embed_dim = backbone.embed_dim
+        self.decoder = decoder
 
     def forward(self, images, mask=None):
         # Original iBOT asserts that a MIM-enabled backbone receives a mask,
@@ -25,7 +26,10 @@ class IdentityEncoder(nn.Module):
             mask = torch.zeros(
                 (images.shape[0], images.shape[-2] // patch_size, images.shape[-1] // patch_size),
                 dtype=torch.bool, device=images.device)
-        return self.backbone(images, mask=mask)[:, 0]
+        tokens = self.backbone(images, mask=mask)
+        if self.decoder is not None:
+            tokens = self.decoder(tokens)
+        return tokens[:, 0]
 
 
 class ArcFace(nn.Module):
@@ -63,6 +67,8 @@ class Stage2(nn.Module):
 
     def train(self, mode=True):
         super().train(mode)
+        if self.student.decoder is not None:
+            self.student.decoder.eval()
         # Keep frozen Real blocks deterministic, including stochastic depth.
         self.real_encoder.eval()
         if mode:
@@ -82,5 +88,5 @@ class Stage2(nn.Module):
         fake_loss, real_loss = F.cross_entropy(
             self.head(features, targets), targets, reduction="none"
         ).chunk(2)
-        alignment = 1 - F.cosine_similarity(fake_features, real_features.detach()).mean()
+        alignment = 1 - F.cosine_similarity(fake_features, real_features).mean()
         return fake_loss.mean(), real_loss.mean(), alignment

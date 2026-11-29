@@ -1,6 +1,7 @@
 """Configuration entry point for MS1Mv3 stage 1."""
 import argparse
 import json
+import math
 import os
 from pathlib import Path
 
@@ -153,7 +154,12 @@ def parse_config(default_config=DEFAULT_STAGE1_CONFIG):
         generator = ProgressiveCRFRPMask(config['stages'], config['patch_size'])
         if config['epochs'] != generator.stages[-1].end_epoch:
             raise SystemExit('epochs must equal final stage end_epoch')
-    if config['pred_start_epoch'] != 0 or config['lambda1'] != 1 or config['lambda2'] != 1:
+    if identity:
+        for key in ('lambda1', 'lambda2', 'identity_weight'):
+            value = config[key]
+            if not isinstance(value, (int, float)) or not math.isfinite(value) or value < 0:
+                cli.error(key + ' must be finite and nonnegative')
+    if config['pred_start_epoch'] != 0 or (not identity and (config['lambda1'] != 1 or config['lambda2'] != 1)):
         raise SystemExit('Keep original CLS + MIM active with unit weights for this experiment')
     if config.get('visible_decoder'):
         if any(stage.ratio != 0.75 for stage in generator.stages):

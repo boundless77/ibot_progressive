@@ -103,7 +103,7 @@ def restore_experiment(checkpoint, args, optimizer, scaler, loss):
     saved_args = checkpoint['args']
     saved_args = vars(saved_args) if isinstance(saved_args, argparse.Namespace) else saved_args
     if identity:
-        for key in ('mask_mode', 'identity_weight', 'arcface_margin', 'arcface_scale',
+        for key in ('mask_mode', 'lambda1', 'lambda2', 'identity_weight', 'arcface_margin', 'arcface_scale',
                     'num_classes', 'num_images', 'recordio_signature', 'blendface_masks'):
             if saved_args.get(key) != getattr(args, key):
                 raise ValueError('Resume configuration differs: %s' % key)

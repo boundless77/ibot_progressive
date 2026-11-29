@@ -4,7 +4,7 @@
   "manifest": "",
   "online_masks": "",
   "real_recordio": "/mnt/home/chenxiaofu/facetrack/data/ms1mv3",
-  "output": "outputs/ms1mv3_stage2/infoswap.pth",
+  "output": "outputs/ms1mv3_stage2",
   "validation_config": "configs/stage2_validation.yaml",
   "seed": 42,
   "epochs": 5,

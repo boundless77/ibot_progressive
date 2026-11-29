@@ -25,7 +25,8 @@ from progressive.checkpoints import trusted_load
 from progressive.evaluation import RetrievalValidation, encoder_from_checkpoint
 from progressive.identity import ArcFace, Stage2
 from progressive.stage2_data import training_data
-
+from progressive.checkpoints import bare_state
+from progressive.visible_decoder import PatchDecoder
 
 def save_checkpoint_atomically(state, path):
     """Save atomically; retry legacy format without replacing a valid file on failure."""
@@ -108,7 +109,7 @@ def parse_args():
     parser.add_argument(
         "--online_masks", help="BlendFace masks_packed; synthesize online from data_root RecordIO"
     )
-    parser.add_argument("--output")
+    parser.add_argument("--output", help="Output directory; each run creates a timestamp subdirectory")
     parser.add_argument(
         "--real_recordio", help="MS1Mv3 Real RecordIO used for offline Fake training"
     )
@@ -179,6 +180,24 @@ def build_model(args, device, num_classes):
     student = encoder_from_checkpoint(checkpoint, device, role="student").requires_grad_(True)
     real_encoder = encoder_from_checkpoint(checkpoint, device, role="teacher")
     student.input_size = real_encoder.input_size = 224
+    stage1_args = checkpoint["args"]
+    if not isinstance(stage1_args, dict):
+        stage1_args = vars(stage1_args)
+
+    decoder = PatchDecoder(
+        student.embed_dim,
+        stage1_args["decoder_depth"],
+        stage1_args["decoder_width"],
+        student.backbone.patch_embed.num_patches,
+    )
+
+    decoder_state = {
+        name[len("decoder."):]: value
+        for name, value in bare_state(checkpoint["student"]).items()
+        if name.startswith("decoder.")
+    }
+    decoder.load_state_dict(decoder_state, strict=True)
+    student.decoder = decoder.to(device).eval().requires_grad_(False)
     real_encoder.backbone.blocks[-2:].requires_grad_(True)
     real_encoder.backbone.norm.requires_grad_(True)
     head = ArcFace(student.embed_dim, num_classes).to(device)
@@ -236,6 +255,14 @@ def save_checkpoint(model, identities, args, path, epoch, step, metrics):
         "args": {"arch": "vit_base", "patch_size": 16},
         "training_args": vars(args),
     }
+    if model.student.decoder is not None:
+        decoder = model.student.decoder
+        state["decoder"] = decoder.state_dict()
+        state["decoder_config"] = {
+            "depth": len(decoder.blocks),
+            "width": decoder.input_proj.out_features,
+            "num_patches": decoder.pos_embed.shape[1] - 1,
+        }
     return save_checkpoint_atomically(state, path)
 
 
@@ -248,16 +275,16 @@ def main():
     is_main = rank == 0
     validation = None
     if is_main:
-        run_dir = output.parent / datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
+        run_dir = output / datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
         run_dir.mkdir(parents=True, exist_ok=False)
-        output = run_dir / output.name
-        best_output = output.with_name(f"{output.stem}_best{output.suffix}")
+        output = run_dir / "checkpoint.pth"
+        best_output = run_dir / "checkpoint_best.pth"
         logging.basicConfig(
             level=logging.INFO,
             format="Training: %(asctime)s-%(message)s",
             handlers=[
                 logging.StreamHandler(sys.stdout),
-                logging.FileHandler(output.with_suffix(".log"), encoding="utf-8"),
+                logging.FileHandler(run_dir / "training.log", encoding="utf-8"),
             ],
         )
         logging.info("Stage 2 startup: %d process(es)", world_size)
